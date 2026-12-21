@@ -124,8 +124,7 @@ Style: Hook,{font},76,&H00FFFFFF,&H00FFFFFF,{hi},&H00000000,0,0,0,0,100,100,1,0,
 Style: Tag,Poppins Black,34,&H00000000,&H00000000,{hi},&H00000000,0,0,0,0,100,100,3,0,3,10,0,8,0,0,95,1
 """
     ev = ["", "[Events]", "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text"]
-    # small brand tag + hook slides down and pops
-    ev.append(f"Dialogue: 2,{ass_time(0)},{ass_time(dur)},Tag,,0,0,0,,{{\\fad(250,0)}}  CRICKET BUZZ  ")
+    # hook slides down and pops (no brand tag, per owner)
     ev.append(f"Dialogue: 2,{ass_time(0)},{ass_time(dur)},Hook,,0,0,0,,"
               f"{{\\move(540,-160,540,175,0,380)\\an8\\fscx70\\fscy70\\t(0,380,\\fscx104\\fscy104)\\t(380,520,\\fscx100\\fscy100)}}"
               f"{esc(hook.upper())}")

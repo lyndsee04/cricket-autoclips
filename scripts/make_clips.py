@@ -58,6 +58,17 @@ def gemini(parts, json_out=False, temp=0.3):
     raise RuntimeError(f"Gemini failed: {str(last)[:300]}")
 
 
+def tsec(v):
+    """Gemini sometimes returns '2:3' or '01:02.5' instead of seconds."""
+    if isinstance(v, (int, float)):
+        return float(v)
+    v = str(v).strip().replace(",", ".")
+    sec = 0.0
+    for part in v.split(":"):
+        sec = sec * 60 + float(part or 0)
+    return sec
+
+
 def srt_time(s):
     h, m = divmod(int(s), 3600); m, sec = divmod(m, 60)
     return f"{h:02d}:{m:02d}:{sec:02d},{int(round((s % 1) * 1000)):03d}"
@@ -79,7 +90,9 @@ def transcribe(video):
         {"text": "Transcribe this cricket interview / press conference verbatim. Write Hindi speech in Roman script "
                  "(Hinglish), English as English. Return a JSON list of {\"start\": sec, \"end\": sec, \"text\": str}, "
                  "segments of at most 5 seconds, precise timestamps, no speaker labels."}], True, 0.1)
-    segs = [s for s in segs if s.get("text", "").strip() and float(s["end"]) > float(s["start"])]
+    for s_ in segs:
+        s_["start"], s_["end"] = tsec(s_.get("start", 0)), tsec(s_.get("end", 0))
+    segs = [s for s in segs if s.get("text", "").strip() and s["end"] > s["start"]]
     srt = video.with_suffix(".srt")
     srt.write_text("\n".join(f"{i}\n{srt_time(float(s['start']))} --> {srt_time(float(s['end']))}\n{s['text'].strip()}\n"
                              for i, s in enumerate(segs, 1)), encoding="utf-8")
@@ -240,7 +253,7 @@ def main():
                 else:
                     continue
                 for x in p:
-                    x["start"], x["end"] = float(x["start"]), min(float(x["end"]), dur + 1)
+                    x["start"], x["end"] = tsec(x["start"]), min(tsec(x["end"]), dur + 1)
                     if 12 <= x["end"] - x["start"] <= 95 and x.get("hook") and \
                             all(overlap(x, y) < 0.6 for y in all_picks):
                         x["engine"] = engine; all_picks.append(x)

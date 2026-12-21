@@ -1,106 +1,277 @@
-"""Turn each downloaded video into vertical 9:16 captioned clips using Gemini.
+"""Turn each downloaded video into pro-edited vertical 9:16 clips with TWO clip-pickers.
 
-1. Gemini transcribes the audio to word-timed segments.
-2. Gemini picks the best self-contained moments (30-75 s).
-3. ffmpeg renders 1080x1920 with a blurred background, title card and bold captions.
+Engine 1 "Gemini Pro": Gemini reads the transcript and picks the best moments.
+Engine 2 "AutoClip":   github.com/zhouxiaoka/autoclip picks its own best moments
+                       (same transcript, Gemini as its LLM).
+Both engines' picks go through one renderer:
+  - 1080x1920, speaker punch-in over blurred background, loudness normalised (-14 LUFS)
+  - animated hook title (slide-in box), word-by-word pop captions with highlight,
+    rotating font/colour styles, animated progress bar.
+Every clip gets a Hinglish title, description and hashtags for YouTube/Facebook.
+A failure in one engine never stops the other.
 """
-import base64, json, os, re, subprocess, time
+import base64, json, os, re, subprocess, sys, time, traceback
 from datetime import datetime, timezone
 from pathlib import Path
 import requests
 
 KEY = os.environ["GEMINI_API_KEY"]
 MODEL = os.environ.get("GEMINI_MODEL", "gemini-flash-latest")
+FALLBACK_MODELS = [MODEL, "gemini-flash-latest", "gemini-flash-lite-latest"]
 WORK, OUT = Path("work"), Path("out")
 OUT.mkdir(exist_ok=True)
-CLIPS_PER_VIDEO = int(os.environ.get("CLIPS_PER_VIDEO", "3"))
+CLIPS_PER_ENGINE = int(os.environ.get("CLIPS_PER_ENGINE", "3"))
+ENGINES = os.environ.get("ENGINES", "gemini,autoclip").split(",")
+
+# name, font, base colour, highlight colour, outline (ASS &HBBGGRR)
+STYLES = [
+    ("Bold Yellow", "Anton", "&H00FFFFFF", "&H0000E5FF", "&H00000000", "&H0000E5FF"),
+    ("Neon Green", "Poppins Black", "&H00FFFFFF", "&H0066FF33", "&H00101010", "&H0066FF33"),
+    ("Red Impact", "Bebas Neue", "&H00FFFFFF", "&H003B3BFF", "&H00000000", "&H003B3BFF"),
+]
 
 
-def gemini(parts, json_out=False):
-    body = {"contents": [{"parts": parts}], "generationConfig": {"temperature": 0.2}}
+def log(*a):
+    print(*a, file=sys.stderr, flush=True)
+
+
+def gemini(parts, json_out=False, temp=0.3):
+    body = {"contents": [{"parts": parts}], "generationConfig": {"temperature": temp}}
     if json_out:
         body["generationConfig"]["responseMimeType"] = "application/json"
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/{MODEL}:generateContent"
-    for attempt in range(4):
-        r = requests.post(url, json=body, headers={"x-goog-api-key": KEY}, timeout=300)
-        if r.status_code in (429, 500, 503) and attempt < 3:
-            time.sleep(20 * (attempt + 1)); continue
-        r.raise_for_status()
-        text = r.json()["candidates"][0]["content"]["parts"][0]["text"]
-        return re.sub(r"^```\w*\n|```\s*$", "", text.strip())
+    last = None
+    for model in dict.fromkeys(FALLBACK_MODELS):
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+        for attempt in range(4):
+            try:
+                r = requests.post(url, json=body, headers={"x-goog-api-key": KEY}, timeout=300)
+            except requests.RequestException as e:
+                last = e; time.sleep(15 * (attempt + 1)); continue
+            if r.status_code == 404:
+                last = r.text; break  # model retired: try next model
+            if r.status_code in (429, 500, 502, 503, 504):
+                last = r.text; time.sleep(20 * (attempt + 1)); continue
+            r.raise_for_status()
+            text = r.json()["candidates"][0]["content"]["parts"][0]["text"]
+            text = re.sub(r"^```\w*\n|```\s*$", "", text.strip())
+            return json.loads(text) if json_out else text
+    raise RuntimeError(f"Gemini failed: {str(last)[:300]}")
 
 
-def ts(s):
+def srt_time(s):
+    h, m = divmod(int(s), 3600); m, sec = divmod(m, 60)
+    return f"{h:02d}:{m:02d}:{sec:02d},{int(round((s % 1) * 1000)):03d}"
+
+
+def ass_time(s):
+    s = max(0.0, s)
     h, m = divmod(int(s), 3600); m, sec = divmod(m, 60)
     return f"{h}:{m:02d}:{sec:02d}.{int((s % 1) * 100):02d}"
 
 
-def ass_file(segments, start, end, title, path):
-    head = """[Script Info]
+def transcribe(video):
+    audio = video.with_suffix(".mp3")
+    subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-i", str(video), "-vn", "-ac", "1", "-ar", "16000",
+                    "-b:a", "40k", str(audio)], check=True)
+    b64 = base64.b64encode(audio.read_bytes()).decode()
+    segs = gemini([
+        {"inline_data": {"mime_type": "audio/mp3", "data": b64}},
+        {"text": "Transcribe this cricket interview / press conference verbatim. Write Hindi speech in Roman script "
+                 "(Hinglish), English as English. Return a JSON list of {\"start\": sec, \"end\": sec, \"text\": str}, "
+                 "segments of at most 5 seconds, precise timestamps, no speaker labels."}], True, 0.1)
+    segs = [s for s in segs if s.get("text", "").strip() and float(s["end"]) > float(s["start"])]
+    srt = video.with_suffix(".srt")
+    srt.write_text("\n".join(f"{i}\n{srt_time(float(s['start']))} --> {srt_time(float(s['end']))}\n{s['text'].strip()}\n"
+                             for i, s in enumerate(segs, 1)), encoding="utf-8")
+    return segs, srt
+
+
+def words_timed(segs, start, end):
+    """Spread each segment's words over its time, weighted by word length."""
+    out = []
+    for s in segs:
+        a, b = float(s["start"]), float(s["end"])
+        ws = s["text"].split()
+        if not ws or b <= start or a >= end:
+            continue
+        total = sum(len(w) + 2 for w in ws)
+        t = a
+        for w in ws:
+            d = (b - a) * (len(w) + 2) / total
+            if t + d > start and t < end:
+                out.append((max(t, start) - start, min(t + d, end) - start, w))
+            t += d
+    return out
+
+
+def esc(t):
+    return t.replace("\\", "").replace("{", "(").replace("}", ")")
+
+
+def build_ass(segs, start, end, hook, style, path):
+    _, font, base, hi, outline, bar = style
+    dur = end - start
+    head = f"""[Script Info]
 ScriptType: v4.00+
 PlayResX: 1080
 PlayResY: 1920
+WrapStyle: 2
 
 [V4+ Styles]
 Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
-Style: Cap,Noto Sans,64,&H00FFFFFF,&H0000D7FF,&H00000000,&H80000000,1,0,0,0,100,100,0,0,1,5,2,2,60,60,420,1
-Style: Title,Noto Sans,58,&H0000D7FF,&H00FFFFFF,&H00000000,&HB0000000,1,0,0,0,100,100,0,0,3,0,0,8,60,60,180,1
-
-[Events]
-Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+Style: Cap,{font},104,{base},{hi},{outline},&H90000000,0,0,0,0,100,100,2,0,1,7,4,5,50,50,0,1
+Style: Hook,{font},76,&H00FFFFFF,&H00FFFFFF,{hi},&H00000000,0,0,0,0,100,100,1,0,3,18,0,8,70,70,150,1
+Style: Tag,Poppins Black,34,&H00000000,&H00000000,{hi},&H00000000,0,0,0,0,100,100,3,0,3,10,0,8,0,0,95,1
 """
-    lines = [f"Dialogue: 1,{ts(0)},{ts(end - start)},Title,,0,0,0,,{{\\fad(300,0)}}{title}"]
-    for seg in segments:
-        a, b = max(seg["start"], start), min(seg["end"], end)
-        if b <= a:
-            continue
-        words = seg["text"].split()
-        if not words:
-            continue
-        per = (b - a) / len(words)
-        for i in range(0, len(words), 4):  # 4-word chunks, karaoke highlight per word
-            chunk = words[i:i + 4]
-            ca = a + i * per
-            cb = min(b, ca + per * len(chunk))
-            k = "".join(f"{{\\k{int(per * 100)}}}{w} " for w in chunk)
-            lines.append(f"Dialogue: 0,{ts(ca - start)},{ts(cb - start)},Cap,,0,0,0,,{{\\fad(80,80)}}{k.strip()}")
-    Path(path).write_text(head + "\n".join(lines) + "\n", encoding="utf-8")
+    ev = ["", "[Events]", "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text"]
+    # small brand tag + hook slides down and pops
+    ev.append(f"Dialogue: 2,{ass_time(0)},{ass_time(dur)},Tag,,0,0,0,,{{\\fad(250,0)}}  CRICKET BUZZ  ")
+    ev.append(f"Dialogue: 2,{ass_time(0)},{ass_time(dur)},Hook,,0,0,0,,"
+              f"{{\\move(540,-160,540,175,0,380)\\an8\\fscx70\\fscy70\\t(0,380,\\fscx104\\fscy104)\\t(380,520,\\fscx100\\fscy100)}}"
+              f"{esc(hook.upper())}")
+    words = words_timed(segs, start, end)
+    y = 1650
+    for i in range(0, len(words), 3):  # 3-word groups, active word pops in highlight colour
+        grp = words[i:i + 3]
+        g_end = grp[-1][1] if i + 3 >= len(words) else words[i + 3][0]
+        for j, (wa, wb, _) in enumerate(grp):
+            seg_end = grp[j + 1][0] if j + 1 < len(grp) else g_end
+            parts = []
+            for k, (_, _, w) in enumerate(grp):
+                w = esc(w.upper())
+                if k == j:
+                    parts.append(f"{{\\c{hi}\\fscx118\\fscy118\\t(0,90,\\fscx108\\fscy108)}}{w}{{\\c{base}\\fscx100\\fscy100}}")
+                else:
+                    parts.append(w)
+            intro = "\\fscx80\\fscy80\\t(0,90,\\fscx100\\fscy100)" if j == 0 else ""
+            ev.append(f"Dialogue: 1,{ass_time(wa)},{ass_time(max(seg_end, wa + 0.08))},Cap,,0,0,0,,"
+                      f"{{\\an5\\pos(540,{y}){intro}}}{' '.join(parts)}")
+    Path(path).write_text(head + "\n".join(ev) + "\n", encoding="utf-8")
+
+
+def render(video, start, end, hook, style, ass, out):
+    dur = end - start
+    build_ass(SEGS, start, end, hook, style, ass)
+    bar = style[5].replace("&H00", "")
+    bar_rgb = "0x" + bar[4:6] + bar[2:4] + bar[0:2]
+    fc = (f"[0:v]split[a][b];"
+          f"[a]scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,boxblur=28:4,eq=brightness=-0.12[bg];"
+          f"[b]scale=-2:1180,crop=1080:1180,"
+          f"zoompan=z='min(1+0.0006*on,1.08)':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d=1:s=1080x1180:fps=30[fg];"
+          f"[bg][fg]overlay=0:(H-h)/2-40[v1];"
+          f"color=c={bar_rgb}:s=1080x14:r=30[bar];"
+          f"[v1][bar]overlay=x='-W+W*t/{dur:.2f}':y=H-14:shortest=1[v2];"
+          f"[v2]subtitles={ass}:fontsdir={Path.home() / '.fonts'}[v]")
+    subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-ss", f"{start:.2f}", "-to", f"{end:.2f}", "-i", str(video),
+                    "-filter_complex", fc, "-map", "[v]", "-map", "0:a?",
+                    "-af", "loudnorm=I=-14:TP=-1.5:LRA=11", "-r", "30",
+                    "-c:v", "libx264", "-preset", "medium", "-crf", "19", "-pix_fmt", "yuv420p",
+                    "-c:a", "aac", "-b:a", "160k", "-movflags", "+faststart", str(out)], check=True)
+
+
+def transcript_text(segs):
+    return "\n".join(f"[{float(s['start']):.1f}-{float(s['end']):.1f}] {s['text']}" for s in segs)[:150000]
+
+
+PACK = ("For each, also write: hook (punchy 3-6 word on-screen hook, Hinglish or English), "
+        "title (YouTube Shorts title under 80 chars, curiosity-driven, no clickbait lies), "
+        "description (2 lines Hinglish), hashtags (8 relevant hashtags as one string).")
+
+
+def picks_gemini(segs, source_title):
+    return gemini([{"text": f"Video: {source_title}\nTranscript:\n{transcript_text(segs)}\n\n"
+                            f"Pick the {CLIPS_PER_ENGINE} best self-contained, highly shareable moments (25-70 seconds) "
+                            "for YouTube Shorts / Facebook Reels: strong opinions, emotion, funny lines, praise, big reveals. "
+                            "Start at the start of a sentence, end after a complete thought. " + PACK +
+                            " Return JSON list of {start, end, hook, title, description, hashtags}."}], True)
+
+
+def picks_autoclip(video, srt):
+    env = dict(os.environ, AUTOCLIP_API_KEY=KEY, AUTOCLIP_DATA_DIR=str(WORK / "autoclip-data"))
+    r = subprocess.run(["autoclip", "run", str(video), "--srt", str(srt), "--provider", "gemini", "--model", MODEL,
+                        "--category", "speech", "--min-score", "0.5", "--no-db", "--json"],
+                       capture_output=True, text=True, timeout=1800, env=env)
+    m = re.search(r"\{.*\}\s*$", r.stdout, re.S)
+    if r.returncode != 0 or not m:
+        raise RuntimeError(f"autoclip exit {r.returncode}: {r.stderr[-500:]}")
+    data = json.loads(m.group(0))
+
+    def sec(t):
+        h, mi, s = t.replace(",", ".").split(":"); return int(h) * 3600 + int(mi) * 60 + float(s)
+    clips = sorted(data.get("clips", []), key=lambda c: -float(c.get("score", 0)))[:CLIPS_PER_ENGINE]
+    return [{"start": sec(c["start_time"]), "end": sec(c["end_time"]), "score": c.get("score")} for c in clips]
+
+
+def add_copy(picks, segs, source_title):
+    """AutoClip writes Chinese titles; get Hinglish hook/title/desc/hashtags from Gemini."""
+    spans = [{"i": i, "text": " ".join(s["text"] for s in segs
+                                       if float(s["end"]) > p["start"] and float(s["start"]) < p["end"])[:3000]}
+             for i, p in enumerate(picks)]
+    copy = gemini([{"text": f"Video: {source_title}\nClips (JSON): {json.dumps(spans, ensure_ascii=False)}\n\n" + PACK +
+                            " Return JSON list of {i, hook, title, description, hashtags} in the same order."}], True)
+    for c in copy:
+        if 0 <= int(c.get("i", -1)) < len(picks):
+            picks[int(c["i"])].update({k: c.get(k, "") for k in ("hook", "title", "description", "hashtags")})
+    return picks
+
+
+def overlap(a, b):
+    inter = max(0.0, min(a["end"], b["end"]) - max(a["start"], b["start"]))
+    return inter / max(1e-6, min(a["end"] - a["start"], b["end"] - b["start"]))
 
 
 def main():
+    global SEGS
     sources = json.loads((WORK / "sources.json").read_text())
-    meta = []
+    meta, errors, n = [], [], 0
     for src in sources:
         video = WORK / src["file"]
-        audio = video.with_suffix(".mp3")
-        subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-i", str(video), "-vn", "-ac", "1", "-b:a", "48k", str(audio)], check=True)
-        b64 = base64.b64encode(audio.read_bytes()).decode()
-        segs = json.loads(gemini([
-            {"inline_data": {"mime_type": "audio/mp3", "data": b64}},
-            {"text": "Transcribe this cricket post-match interview/press conference verbatim, keeping each speaker's language "
-                     "(Hindi in Roman script). Return JSON list of {start, end, text} with times in seconds, segments <= 6 s."}], True))
-        picks = json.loads(gemini([{"text":
-            f"Transcript segments (JSON): {json.dumps(segs)[:180000]}\n\nPick the {CLIPS_PER_VIDEO} best self-contained, "
-            "share-worthy moments (30-75 seconds each) for YouTube Shorts / Reels. Return JSON list of "
-            "{start, end, title} where title is a punchy 3-7 word hook."}], True))
-        for n, p in enumerate(picks[:CLIPS_PER_VIDEO], 1):
-            start, end = float(p["start"]), float(p["end"])
-            safe = re.sub(r"[^A-Za-z0-9]+", "_", p["title"]).strip("_")[:40]
-            name = f"{video.stem}_{n}_{safe}.mp4"
-            ass = WORK / f"{video.stem}_{n}.ass"
-            ass_file(segs, start, end, p["title"].replace(",", " "), ass)
-            vf = ("[0:v]split[a][b];[a]scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,boxblur=30:5[bg];"
-                  "[b]scale=1080:-2[fg];[bg][fg]overlay=(W-w)/2:(H-h)/2,"
-                  f"subtitles={ass}")
-            subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-ss", str(start), "-to", str(end), "-i", str(video),
-                            "-filter_complex", vf, "-c:v", "libx264", "-preset", "medium", "-crf", "20",
-                            "-c:a", "aac", "-b:a", "160k", "-movflags", "+faststart", str(OUT / name)], check=True)
-            meta.append({"file": name, "title": p["title"], "source_url": src["source_url"], "source_title": src["title"],
-                         "start": start, "end": end, "model": MODEL,
+        try:
+            SEGS, srt = transcribe(video)
+        except Exception as e:
+            errors.append(f"transcribe {src['source_url']}: {e}"); continue
+        dur = float(SEGS[-1]["end"]) if SEGS else 0
+        all_picks = []
+        for engine in ENGINES:
+            try:
+                if engine == "gemini":
+                    p = picks_gemini(SEGS, src["title"])
+                elif engine == "autoclip":
+                    p = add_copy(picks_autoclip(video, srt), SEGS, src["title"])
+                else:
+                    continue
+                for x in p:
+                    x["start"], x["end"] = float(x["start"]), min(float(x["end"]), dur + 1)
+                    if 12 <= x["end"] - x["start"] <= 95 and x.get("hook") and \
+                            all(overlap(x, y) < 0.6 for y in all_picks):
+                        x["engine"] = engine; all_picks.append(x)
+            except Exception as e:
+                errors.append(f"{engine} on {src['source_url']}: {e}")
+                log(traceback.format_exc())
+        for p in all_picks:
+            n += 1
+            style = STYLES[(n - 1) % len(STYLES)]
+            safe = re.sub(r"[^A-Za-z0-9]+", "_", p["hook"]).strip("_")[:40] or "clip"
+            name = f"{n:02d}_{p['engine']}_{safe}.mp4"
+            try:
+                render(video, p["start"], p["end"], p["hook"], style, WORK / f"c{n}.ass", OUT / name)
+            except Exception as e:
+                errors.append(f"render {name}: {e}"); continue
+            meta.append({"file": name, "engine": "AutoClip" if p["engine"] == "autoclip" else "Gemini Pro",
+                         "style": style[0], "hook": p["hook"], "title": p.get("title", p["hook"]),
+                         "description": p.get("description", ""), "hashtags": p.get("hashtags", ""),
+                         "source_url": src["source_url"], "source_title": src["title"],
+                         "start": p["start"], "end": p["end"], "model": MODEL,
                          "made_at": datetime.now(timezone.utc).isoformat()})
     (OUT / "metadata.json").write_text(json.dumps(meta, indent=1, ensure_ascii=False))
-    print(f"{len(meta)} clip(s) made")
+    (OUT / "errors.json").write_text(json.dumps(errors, indent=1, ensure_ascii=False))
+    log(f"{len(meta)} clip(s) made, {len(errors)} error(s)")
+    for e in errors:
+        log("ERR", e)
+    if sources and not meta:
+        sys.exit(1)  # nothing produced -> failure alert fires
 
 
+SEGS = []
 if __name__ == "__main__":
     main()

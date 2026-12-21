@@ -11,6 +11,10 @@ BASE = "https://www.bcci.tv"
 LIST_PAGES = [f"{BASE}/latest-videos", f"{BASE}/videos"]
 KEYWORDS = re.compile(r"press-conference|presser|interview|post-match|postmatch|speaks|reacts|"
                       r"gill|kohli|gambhir|rohit|captain|coach", re.I)
+# short action clips (sixes, wickets, celebrations) have no speech -> skip, saves Gemini quota
+SKIP = re.compile(r"-six-|-sixes|-four|fifty|-ton-|century|wicket|celebrat|highlights|-moment-|placement|"
+                  r"fours-galore|in-no-time|cover-drive|catch|run-out|stumping|reigns|making-merry|leads-the-chase", re.I)
+MIN_SECONDS = int(os.environ.get("MIN_VIDEO_SECONDS", "60"))
 HEADERS = {"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/124 Safari/537.36"}
 SEEN = Path("state/seen.json")
 WORK = Path("work"); WORK.mkdir(exist_ok=True)
@@ -37,7 +41,7 @@ def candidates():
             continue
         for slug in re.findall(r'(?:https://www\.bcci\.tv)?/videos/([a-z0-9\-]+)', html):
             url = f"{BASE}/videos/{slug}"
-            if KEYWORDS.search(slug) and url not in found:
+            if KEYWORDS.search(slug) and not SKIP.search(slug) and url not in found:
                 found.append(url)
     return found
 
@@ -58,6 +62,15 @@ def main():
         src = stream_url(html)
         if not src:
             print(f"no stream on {url}")
+            seen.append(url)
+            continue
+        try:
+            secs = float(subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", src],
+                                        capture_output=True, text=True, timeout=120).stdout.strip() or 0)
+        except Exception:
+            secs = 0
+        if 0 < secs < MIN_SECONDS and not os.environ.get("VIDEO_URL"):
+            print(f"too short ({secs:.0f}s), skipping {url}")
             seen.append(url)
             continue
         title_m = re.search(r"<title>(.*?)</title>", html, re.S)

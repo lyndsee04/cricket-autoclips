@@ -1,0 +1,115 @@
+name: autoclips
+
+# Clip making is OFF until the repo variable CLIPS_ENABLED is set to "true"
+# (Settings > Secrets and variables > Actions > Variables).
+on:
+  schedule:
+    - cron: "30 */3 * * *"   # every 3 hours
+  workflow_dispatch:
+    inputs:
+      video_url:
+        description: "Optional: a specific BCCI.tv video page to clip"
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+concurrency:
+  group: autoclips
+  cancel-in-progress: false
+
+jobs:
+  gate:
+    runs-on: ubuntu-latest
+    outputs:
+      enabled: ${{ steps.g.outputs.enabled }}
+    steps:
+      - id: g
+        env:
+          CLIPS_ENABLED: ${{ vars.CLIPS_ENABLED }}
+          HAS_GEMINI: ${{ secrets.GEMINI_API_KEY != '' }}
+          HAS_TG: ${{ secrets.TELEGRAM_BOT_TOKEN != '' }}
+        run: |
+          if [ "$CLIPS_ENABLED" = "true" ] && [ "$HAS_GEMINI" = "true" ] && [ "$HAS_TG" = "true" ]; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+            echo "Clips disabled (CLIPS_ENABLED=$CLIPS_ENABLED, gemini=$HAS_GEMINI, telegram=$HAS_TG). Nothing to do."
+          fi
+
+  clips:
+    needs: gate
+    if: needs.gate.outputs.enabled == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env:
+      GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+      TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+      TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+      GEMINI_MODEL: ${{ vars.GEMINI_MODEL || 'gemini-flash-latest' }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install latest tools
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg fonts-noto-core fonts-noto-ui-core
+          python -m pip install -U pip
+          python -m pip install -U -r requirements.txt
+      - name: Discover new post-match videos
+        id: discover
+        env:
+          VIDEO_URL: ${{ github.event.inputs.video_url }}
+        run: |
+          for i in 1 2 3; do python scripts/discover.py && break || sleep 30; done
+          echo "count=$(ls work/*.mp4 2>/dev/null | wc -l)" >> "$GITHUB_OUTPUT"
+      - name: Make clips
+        if: steps.discover.outputs.count != '0'
+        run: python scripts/make_clips.py
+      - name: Send to Telegram
+        if: steps.discover.outputs.count != '0'
+        run: python scripts/send_telegram.py
+      - name: Backup as artifact
+        if: steps.discover.outputs.count != '0'
+        uses: actions/upload-artifact@v4
+        with:
+          name: clips-${{ github.run_id }}
+          path: |
+            out/*.mp4
+            out/metadata.json
+          retention-days: 90
+      - name: Backup as Release
+        if: steps.discover.outputs.count != '0'
+        run: |
+          tag="clips-$(date -u +%Y%m%d-%H%M)-${GITHUB_RUN_ID}"
+          gh release create "$tag" out/*.mp4 out/metadata.json --title "$tag" --notes "Auto clips run ${GITHUB_RUN_ID}"
+          # keep the newest 30 releases
+          gh release list --limit 200 --json tagName,createdAt -q 'sort_by(.createdAt)|reverse|.[30:]|.[].tagName' \
+            | xargs -r -n1 gh release delete --yes --cleanup-tag
+      - name: Save seen list
+        if: steps.discover.outputs.count != '0'
+        run: |
+          git config user.name "autoclips-bot"
+          git config user.email "actions@users.noreply.github.com"
+          git add state/seen.json
+          git commit -m "state: mark processed videos" || true
+          git push
+
+  alert:
+    needs: [gate, clips]
+    if: failure()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Telegram failure alert
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          [ -n "$TELEGRAM_BOT_TOKEN" ] || exit 0
+          curl -sS -X POST "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage" \
+            --data-urlencode "chat_id=${TELEGRAM_CHAT_ID}" \
+            --data-urlencode "text=⚠️ cricket-autoclips run fail ho gaya: ${RUN_URL}"

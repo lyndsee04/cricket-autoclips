@@ -48,17 +48,24 @@ jobs:
       TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
       TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
       GEMINI_MODEL: ${{ vars.GEMINI_MODEL || 'gemini-flash-latest' }}
+      ENGINES: ${{ vars.ENGINES || 'gemini,autoclip' }}
+      CLIPS_PER_ENGINE: ${{ vars.CLIPS_PER_ENGINE || '3' }}
       GH_TOKEN: ${{ github.token }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - name: Install latest tools
+      - name: Install latest tools (self-upgrading every run)
         run: |
           sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg fonts-noto-core fonts-noto-ui-core
           python -m pip install -U pip
-          python -m pip install -U -r requirements.txt
+          python -m pip install -U -r requirements.txt || python -m pip install -U requests
+          mkdir -p ~/.fonts
+          for u in ofl/anton/Anton-Regular.ttf ofl/bebasneue/BebasNeue-Regular.ttf ofl/poppins/Poppins-ExtraBold.ttf ofl/poppins/Poppins-Black.ttf; do
+            curl -sfL --retry 3 -o ~/.fonts/$(basename $u) https://github.com/google/fonts/raw/main/$u || true
+          done
+          fc-cache -f >/dev/null
       - name: Discover new post-match videos
         id: discover
         env:
@@ -80,17 +87,19 @@ jobs:
           path: |
             out/*.mp4
             out/metadata.json
+            work/*.srt
           retention-days: 90
       - name: Backup as Release
         if: steps.discover.outputs.count != '0'
         run: |
           tag="clips-$(date -u +%Y%m%d-%H%M)-${GITHUB_RUN_ID}"
-          gh release create "$tag" out/*.mp4 out/metadata.json --title "$tag" --notes "Auto clips run ${GITHUB_RUN_ID}"
-          # keep the newest 30 releases
-          gh release list --limit 200 --json tagName,createdAt -q 'sort_by(.createdAt)|reverse|.[30:]|.[].tagName' \
+          cp work/*.srt out/ 2>/dev/null || true
+          gh release create "$tag" out/*.mp4 out/metadata.json out/*.srt --title "$tag" --notes "Auto clips run ${GITHUB_RUN_ID}"
+          # keep the newest 60 clip releases (code backups are separate)
+          gh release list --limit 300 --json tagName,createdAt -q '[.[]|select(.tagName|startswith("clips-"))]|sort_by(.createdAt)|reverse|.[60:]|.[].tagName' \
             | xargs -r -n1 gh release delete --yes --cleanup-tag
       - name: Save seen list
-        if: steps.discover.outputs.count != '0'
+        if: always() && steps.discover.outcome == 'success'
         run: |
           git config user.name "autoclips-bot"
           git config user.email "actions@users.noreply.github.com"

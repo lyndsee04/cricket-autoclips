@@ -1,0 +1,40 @@
+name: backup
+
+# Weekly full backup: the whole repo (code, workflows, state) as a dated Release
+# asset, so everything can be restored even if files are deleted by mistake.
+on:
+  schedule:
+    - cron: "0 20 * * 0"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  backup:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          d=$(date -u +%Y%m%d)
+          git bundle create repo-$d.bundle --all
+          tar czf code-$d.tar.gz --exclude=.git .
+          gh release create "backup-$d" repo-$d.bundle code-$d.tar.gz --title "Backup $d" --notes "Weekly full backup" || \
+            gh release upload "backup-$d" repo-$d.bundle code-$d.tar.gz --clobber
+          gh release list --limit 300 --json tagName,createdAt -q '[.[]|select(.tagName|startswith("backup-"))]|sort_by(.createdAt)|reverse|.[12:]|.[].tagName' \
+            | xargs -r -n1 gh release delete --yes --cleanup-tag
+  alert:
+    needs: backup
+    if: failure()
+    runs-on: ubuntu-latest
+    steps:
+      - env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: |
+          curl -sS -X POST "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage" \
+            --data-urlencode "chat_id=${TELEGRAM_CHAT_ID}" --data-urlencode "text=⚠️ cricket-autoclips weekly backup fail ho gaya"

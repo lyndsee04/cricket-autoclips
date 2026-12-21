@@ -1,0 +1,55 @@
+name: daily-health
+
+# Every night 9 PM IST: checks the last 24h, re-enables any disabled workflow,
+# and sends a short status report to Telegram so a silent failure never goes unnoticed.
+on:
+  schedule:
+    - cron: "30 15 * * *"
+  workflow_dispatch:
+
+permissions:
+  actions: write
+  contents: read
+
+jobs:
+  health:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Self-heal and report
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          CLIPS_ENABLED: ${{ vars.CLIPS_ENABLED }}
+          HAS_GEMINI: ${{ secrets.GEMINI_API_KEY != '' }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+        run: |
+          set -u
+          healed=""
+          for wf in autoclips.yml keepalive.yml backup.yml; do
+            state=$(gh api repos/$REPO/actions/workflows/$wf -q .state 2>/dev/null || echo missing)
+            if [ "$state" != "active" ] && [ "$state" != "missing" ]; then
+              gh api -X PUT repos/$REPO/actions/workflows/$wf/enable && healed="$healed $wf"
+            fi
+          done
+          since=$(date -u -d '24 hours ago' +%Y-%m-%dT%H:%M:%SZ)
+          runs=$(gh api "repos/$REPO/actions/workflows/autoclips.yml/runs?per_page=30&created=>$since" -q '.workflow_runs')
+          total=$(echo "$runs" | jq length)
+          ok=$(echo "$runs" | jq '[.[]|select(.conclusion=="success")]|length')
+          bad=$(echo "$runs" | jq '[.[]|select(.conclusion=="failure")]|length')
+          clips=$(gh api "repos/$REPO/releases?per_page=50" -q "[.[]|select(.tag_name|startswith(\"clips-\"))|select(.created_at>\"$since\")|.assets[]|select(.name|endswith(\".mp4\"))]|length")
+          gem="OK"
+          code=$(curl -s -o /dev/null -w '%{http_code}' -H "x-goog-api-key: $GEMINI_API_KEY" https://generativelanguage.googleapis.com/v1beta/models/gemini-flash-latest)
+          [ "$code" = "200" ] || gem="PROBLEM (HTTP $code)"
+          icon="✅"; [ "$bad" = "0" ] && [ "$gem" = "OK" ] || icon="⚠️"
+          text="$icon Daily report (cricket-autoclips)
+          Runs 24h: $total (success $ok, fail $bad)
+          Naye clips 24h: $clips
+          Gemini key: $gem
+          Auto-clips: ${CLIPS_ENABLED:-false}"
+          [ -n "$healed" ] && text="$text
+          🔧 Auto-fixed (re-enabled):$healed"
+          text=$(echo "$text" | sed 's/^ *//')
+          curl -sS -X POST "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage" \
+            --data-urlencode "chat_id=${TELEGRAM_CHAT_ID}" --data-urlencode "text=$text" >/dev/null

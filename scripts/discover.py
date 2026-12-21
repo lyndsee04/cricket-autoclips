@@ -56,7 +56,7 @@ def main():
     new = 0
     meta = []
     for url in candidates():
-        if url in seen or new >= MAX_NEW:
+        if (url in seen and not os.environ.get("VIDEO_URL", "").strip()) or new >= MAX_NEW:
             continue
         html = get(url)
         src = stream_url(html)

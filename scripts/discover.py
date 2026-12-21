@@ -1,0 +1,78 @@
+"""Find new India post-match interviews / press conferences on BCCI.tv and download them.
+
+YouTube blocks downloads from CI servers; BCCI.tv serves Mux HLS streams whose
+token is time-limited, so each video page is fetched fresh right before download.
+"""
+import json, os, re, subprocess, sys
+from pathlib import Path
+import requests
+
+BASE = "https://www.bcci.tv"
+LIST_PAGES = [f"{BASE}/latest-videos", f"{BASE}/videos"]
+KEYWORDS = re.compile(r"press-conference|presser|interview|post-match|postmatch|speaks|reacts|"
+                      r"gill|kohli|gambhir|rohit|captain|coach", re.I)
+HEADERS = {"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/124 Safari/537.36"}
+SEEN = Path("state/seen.json")
+WORK = Path("work"); WORK.mkdir(exist_ok=True)
+MAX_NEW = int(os.environ.get("MAX_NEW_VIDEOS", "2"))
+MAX_MINUTES = int(os.environ.get("MAX_VIDEO_MINUTES", "40"))
+
+
+def get(url):
+    r = requests.get(url, headers=HEADERS, timeout=60)
+    r.raise_for_status()
+    return r.text
+
+
+def candidates():
+    forced = os.environ.get("VIDEO_URL", "").strip()
+    if forced:
+        return [forced]
+    found = []
+    for page in LIST_PAGES:
+        try:
+            html = get(page)
+        except Exception as e:  # one list page failing is fine
+            print(f"list page failed {page}: {e}", file=sys.stderr)
+            continue
+        for slug in re.findall(r'(?:https://www\.bcci\.tv)?/videos/([a-z0-9\-]+)', html):
+            url = f"{BASE}/videos/{slug}"
+            if KEYWORDS.search(slug) and url not in found:
+                found.append(url)
+    return found
+
+
+def stream_url(page_html):
+    m = re.search(r'https://stream\.mux\.com/[A-Za-z0-9]+\.m3u8\?token=[A-Za-z0-9._\-]+', page_html)
+    return m.group(0) if m else None
+
+
+def main():
+    seen = json.loads(SEEN.read_text()) if SEEN.exists() else []
+    new = 0
+    meta = []
+    for url in candidates():
+        if url in seen or new >= MAX_NEW:
+            continue
+        html = get(url)
+        src = stream_url(html)
+        if not src:
+            print(f"no stream on {url}")
+            seen.append(url)
+            continue
+        title_m = re.search(r"<title>(.*?)</title>", html, re.S)
+        title = (title_m.group(1).strip() if title_m else url.rsplit("/", 1)[-1])[:150]
+        out = WORK / f"src{new + 1}.mp4"
+        subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-t", str(MAX_MINUTES * 60),
+                        "-i", src, "-c", "copy", str(out)], check=True)
+        meta.append({"file": out.name, "title": title, "source_url": url})
+        seen.append(url)
+        new += 1
+        print(f"downloaded {url}")
+    SEEN.write_text(json.dumps(seen[-500:], indent=1))
+    (WORK / "sources.json").write_text(json.dumps(meta, indent=1))
+    print(f"{new} new video(s)")
+
+
+if __name__ == "__main__":
+    main()

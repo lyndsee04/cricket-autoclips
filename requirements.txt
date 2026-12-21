@@ -1,2 +1,2 @@
 requests>=2.32
-autoclip-mcp>=1.7.9
+autoclip-mcp==1.7.9

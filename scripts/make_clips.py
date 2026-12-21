@@ -154,17 +154,17 @@ def render(video, start, end, hook, style, ass, out):
     build_ass(SEGS, start, end, hook, style, ass)
     bar = style[5].replace("&H00", "")
     bar_rgb = "0x" + bar[4:6] + bar[2:4] + bar[0:2]
-    fc = (f"[0:v]split[a][b];"
+    fc = (f"[0:v]fps=30,setpts=PTS-STARTPTS,split[a][b];"
           f"[a]scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,boxblur=28:4,eq=brightness=-0.12[bg];"
           f"[b]scale=-2:1180,crop=1080:1180,"
-          f"zoompan=z='min(1+0.0006*on,1.08)':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d=1:s=1080x1180:fps=30[fg];"
+          f"scale=w='trunc(1080*(1+0.07*t/{dur:.2f})/2)*2':h=-2:eval=frame,crop=1080:1180,setsar=1[fg];"
           f"[bg][fg]overlay=0:(H-h)/2-40[v1];"
           f"color=c={bar_rgb}:s=1080x14:r=30[bar];"
           f"[v1][bar]overlay=x='-W+W*t/{dur:.2f}':y=H-14:shortest=1[v2];"
           f"[v2]subtitles={ass}:fontsdir={Path.home() / '.fonts'}[v]")
     subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-ss", f"{start:.2f}", "-to", f"{end:.2f}", "-i", str(video),
                     "-filter_complex", fc, "-map", "[v]", "-map", "0:a?",
-                    "-af", "loudnorm=I=-14:TP=-1.5:LRA=11", "-r", "30",
+                    "-af", "asetpts=PTS-STARTPTS,aresample=async=1:first_pts=0,loudnorm=I=-14:TP=-1.5:LRA=11",
                     "-c:v", "libx264", "-preset", "medium", "-crf", "19", "-pix_fmt", "yuv420p",
                     "-c:a", "aac", "-b:a", "160k", "-movflags", "+faststart", str(out)], check=True)
 
@@ -190,10 +190,10 @@ def picks_autoclip(video, srt):
     env = dict(os.environ, AUTOCLIP_API_KEY=KEY, AUTOCLIP_DATA_DIR=str(WORK / "autoclip-data"))
     r = subprocess.run(["autoclip", "run", str(video), "--srt", str(srt), "--provider", "gemini", "--model", MODEL,
                         "--category", "speech", "--min-score", "0.5", "--no-db", "--json"],
-                       capture_output=True, text=True, timeout=1800, env=env)
+                       capture_output=True, text=True, timeout=900, env=env)
     m = re.search(r"\{.*\}\s*$", r.stdout, re.S)
     if r.returncode != 0 or not m:
-        raise RuntimeError(f"autoclip exit {r.returncode}: {r.stderr[-500:]}")
+        raise RuntimeError(f"autoclip exit {r.returncode}: {(r.stdout + r.stderr)[-500:]}")
     data = json.loads(m.group(0))
 
     def sec(t):

@@ -1,5 +1,5 @@
 """Send every clip in out/ to the owner's Telegram with upload-ready title, description and hashtags."""
-import json, os, subprocess, sys, time
+import html, json, os, subprocess, sys, time
 from pathlib import Path
 import requests
 
@@ -26,18 +26,23 @@ def shrink(path):
 meta = json.loads(Path("out/metadata.json").read_text())
 if meta:
     src = sorted({m["source_title"] for m in meta})
-    msg(f"🎬 {len(meta)} naye clips ready!\nSource: " + " | ".join(src)[:500])
+    msg(f"🎬 {len(meta)} naye clips ready! (" + " | ".join(src)[:300] + ")")
 sent, failed = 0, []
 for i, m in enumerate(meta, 1):
-    caption = (f"#{i} [{m['engine']} · {m['style']}]\n\n"
-               f"📌 {m['title']}\n\n{m['description']}\n\n{m['hashtags']}\n\n"
-               f"Source: {m['source_url']}")[:1024]
+    e = html.escape
+    # tap on <code> copies the title; the <pre> block has a one-tap Copy button (caption + hashtags together)
+    caption = (f"#{i} · {e(m['engine'])} · {e(m['style'])}\n\n"
+               f"<b>Title</b> (tap to copy):\n<code>{e(m['title'])}</code>\n\n"
+               f"<b>Caption + hashtags</b>:\n<pre>{e(m['description'])}\n\n{e(m['hashtags'])}</pre>")
+    if len(caption) > 1024:
+        caption = (f"<code>{e(m['title'][:200])}</code>\n\n"
+                   f"<pre>{e(m['description'][:500])}\n\n{e(m['hashtags'][:200])}</pre>")
     path = shrink(Path("out") / m["file"])
     for attempt in range(5):
         try:
             with open(path, "rb") as f:
                 r = requests.post(f"{API}/sendVideo",
-                                  data={"chat_id": CHAT, "caption": caption, "supports_streaming": "true",
+                                  data={"chat_id": CHAT, "caption": caption, "parse_mode": "HTML", "supports_streaming": "true",
                                         "width": 1080, "height": 1920},
                                   files={"video": f}, timeout=900)
             if r.ok:

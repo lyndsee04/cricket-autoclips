@@ -58,11 +58,16 @@ def gemini(parts, json_out=False, temp=0.3):
                 return text
             try:
                 return json.loads(text)
-            except json.JSONDecodeError as e:
-                # Gemini occasionally returns truncated/invalid JSON: retry instead of failing the whole video
-                last = f"bad JSON: {e}: {text[-200:]}"
-                time.sleep(10 * (attempt + 1))
-                continue
+            except json.JSONDecodeError:
+                # sometimes valid JSON is followed by stray text: take the first JSON value
+                try:
+                    obj, _ = json.JSONDecoder().raw_decode(text)
+                    return obj
+                except json.JSONDecodeError as e:
+                    # or the JSON is truncated: retry instead of failing the whole video
+                    last = f"bad JSON: {e}: {text[-200:]}"
+                    time.sleep(10 * (attempt + 1))
+                    continue
     raise RuntimeError(f"Gemini failed: {str(last)[:300]}")
 
 

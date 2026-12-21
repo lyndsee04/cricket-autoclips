@@ -4,7 +4,8 @@ name: daily-health
 # and sends a short status report to Telegram so a silent failure never goes unnoticed.
 on:
   schedule:
-    - cron: "30 15 * * *"
+    - cron: "30 15 * * *"   # 9 PM IST health report
+    - cron: "30 1 * * *"    # 7 AM IST schedule brief
   workflow_dispatch:
 
 permissions:
@@ -12,7 +13,19 @@ permissions:
   contents: read
 
 jobs:
+  schedule-brief:
+    if: github.event.schedule == '30 1 * * *' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: python3 scripts/schedule_brief.py || true
+
   health:
+    if: github.event.schedule != '30 1 * * *'
     runs-on: ubuntu-latest
     steps:
       - name: Self-heal and report

@@ -18,7 +18,7 @@ MIN_SECONDS = int(os.environ.get("MIN_VIDEO_SECONDS", "60"))
 HEADERS = {"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/124 Safari/537.36"}
 SEEN = Path("state/seen.json")
 WORK = Path("work"); WORK.mkdir(exist_ok=True)
-MAX_NEW = int(os.environ.get("MAX_NEW_VIDEOS", "2"))
+MAX_NEW = int(os.environ.get("MAX_NEW_VIDEOS", "3"))
 MAX_MINUTES = int(os.environ.get("MAX_VIDEO_MINUTES", "40"))
 
 
@@ -41,7 +41,8 @@ def candidates():
             continue
         for slug in re.findall(r'(?:https://www\.bcci\.tv)?/videos/([a-z0-9\-]+)', html):
             url = f"{BASE}/videos/{slug}"
-            if KEYWORDS.search(slug) and not SKIP.search(slug) and url not in found:
+            # any player/team talking video counts (interviews, pressers, features); action-only clips skipped
+            if not SKIP.search(slug) and url not in found:
                 found.append(url)
     return found
 

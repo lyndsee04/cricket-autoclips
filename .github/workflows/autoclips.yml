@@ -4,7 +4,7 @@ name: autoclips
 # (Settings > Secrets and variables > Actions > Variables).
 on:
   schedule:
-    - cron: "30 */3 * * *"   # every 3 hours
+    - cron: "30 */2 * * *"   # every 2 hours (cheap check when nothing new)
   workflow_dispatch:
     inputs:
       video_url:

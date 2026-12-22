@@ -30,8 +30,8 @@ def get(url):
 
 def candidates():
     forced = os.environ.get("VIDEO_URL", "").strip()
-    if forced:
-        return [forced]
+    if forced:  # one or more URLs, comma/space separated
+        return [u for u in re.split(r"[,\s]+", forced) if u]
     found = []
     for page in LIST_PAGES:
         try:

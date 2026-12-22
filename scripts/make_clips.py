@@ -22,6 +22,18 @@ WORK, OUT = Path("work"), Path("out")
 OUT.mkdir(exist_ok=True)
 CLIPS_PER_ENGINE = int(os.environ.get("CLIPS_PER_ENGINE", "3"))
 ENGINES = os.environ.get("ENGINES", "gemini,autoclip").split(",")
+# stop starting new work after this many minutes so finished clips still get sent before the job timeout
+BUDGET_MIN = float(os.environ.get("CLIP_BUDGET_MINUTES", "85"))
+T0 = time.time()
+
+
+def media_duration(video):
+    """Real length of the file (Gemini transcript timestamps can run past the end)."""
+    try:
+        return float(subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0",
+                                     str(video)], capture_output=True, text=True, timeout=60).stdout.strip() or 0)
+    except Exception:
+        return 0.0
 
 # name, font, base colour, highlight colour, outline (ASS &HBBGGRR)
 STYLES = [
@@ -95,8 +107,8 @@ def ass_time(s):
 
 def transcribe(video):
     audio = video.with_suffix(".mp3")
-    subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-i", str(video), "-vn", "-ac", "1", "-ar", "16000",
-                    "-b:a", "40k", str(audio)], check=True)
+    subprocess.run(["ffmpeg", "-nostdin", "-y", "-loglevel", "error", "-i", str(video), "-vn", "-ac", "1", "-ar", "16000",
+                    "-b:a", "40k", str(audio)], check=True, timeout=600)
     b64 = base64.b64encode(audio.read_bytes()).decode()
     segs = gemini([
         {"inline_data": {"mime_type": "audio/mp3", "data": b64}},
@@ -106,6 +118,13 @@ def transcribe(video):
     for s_ in segs:
         s_["start"], s_["end"] = tsec(s_.get("start", 0)), tsec(s_.get("end", 0))
     segs = [s for s in segs if s.get("text", "").strip() and s["end"] > s["start"]]
+    real = media_duration(video)
+    if real and segs and segs[-1]["end"] > real * 1.05:
+        # Gemini's clock drifted past the real end: rescale so captions and picks stay inside the video
+        f = real / segs[-1]["end"]
+        log(f"transcript ends at {segs[-1]['end']:.0f}s but video is {real:.0f}s; rescaling x{f:.3f}")
+        for s_ in segs:
+            s_["start"], s_["end"] = s_["start"] * f, s_["end"] * f
     srt = video.with_suffix(".srt")
     srt.write_text("\n".join(f"{i}\n{srt_time(float(s['start']))} --> {srt_time(float(s['end']))}\n{s['text'].strip()}\n"
                              for i, s in enumerate(segs, 1)), encoding="utf-8")
@@ -187,11 +206,12 @@ def render(video, start, end, hook, style, ass, out):
           f"color=c={bar_rgb}:s=1080x14:r=30[bar];"
           f"[v1][bar]overlay=x='-W+W*t/{dur:.2f}':y=H-14:shortest=1[v2];"
           f"[v2]subtitles={ass}:fontsdir={Path.home() / '.fonts'}[v]")
-    subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-ss", f"{start:.2f}", "-to", f"{end:.2f}", "-i", str(video),
+    subprocess.run(["ffmpeg", "-nostdin", "-y", "-loglevel", "error", "-ss", f"{start:.2f}", "-to", f"{end:.2f}", "-i", str(video),
                     "-filter_complex", fc, "-map", "[v]", "-map", "0:a?",
                     "-af", "asetpts=PTS-STARTPTS,aresample=async=1:first_pts=0,loudnorm=I=-14:TP=-1.5:LRA=11",
                     "-c:v", "libx264", "-preset", "medium", "-crf", "19", "-pix_fmt", "yuv420p",
-                    "-c:a", "aac", "-b:a", "160k", "-movflags", "+faststart", str(out)], check=True)
+                    "-c:a", "aac", "-b:a", "160k", "-movflags", "+faststart", str(out)], check=True,
+                   timeout=max(600, int(dur * 25)))  # a pick outside the video makes ffmpeg hang forever
 
 
 def transcript_text(segs):
@@ -255,7 +275,12 @@ def main():
             SEGS, srt = transcribe(video)
         except Exception as e:
             errors.append(f"transcribe {src['source_url']}: {e}"); continue
-        dur = float(SEGS[-1]["end"]) if SEGS else 0
+        if (time.time() - T0) / 60 > BUDGET_MIN:
+            errors.append(f"time budget hit, skipped {src['source_url']}"); continue
+        log(f"transcribed {src['source_url']} ({len(SEGS)} segments, {(time.time() - T0) / 60:.1f} min)")
+        real = media_duration(video)
+        tend = float(SEGS[-1]["end"]) if SEGS else 0
+        dur = min(real, tend) if real and tend else (real or tend)
         all_picks = []
         for engine in ENGINES:
             try:
@@ -266,8 +291,8 @@ def main():
                 else:
                     continue
                 for x in p:
-                    x["start"], x["end"] = tsec(x["start"]), min(tsec(x["end"]), dur + 1)
-                    if 12 <= x["end"] - x["start"] <= 95 and x.get("hook") and \
+                    x["start"], x["end"] = tsec(x["start"]), min(tsec(x["end"]), dur)
+                    if 12 <= x["end"] - x["start"] <= 95 and x["start"] < dur - 5 and x.get("hook") and \
                             all(overlap(x, y) < 0.6 for y in all_picks):
                         x["engine"] = engine; all_picks.append(x)
             except Exception as e:
@@ -278,8 +303,12 @@ def main():
             style = STYLES[(n - 1) % len(STYLES)]
             safe = re.sub(r"[^A-Za-z0-9]+", "_", p["hook"]).strip("_")[:40] or "clip"
             name = f"{n:02d}_{p['engine']}_{safe}.mp4"
+            if (time.time() - T0) / 60 > BUDGET_MIN:
+                errors.append(f"time budget hit, skipped render {name}"); continue
             try:
+                t1 = time.time()
                 render(video, p["start"], p["end"], p["hook"], style, WORK / f"c{n}.ass", OUT / name)
+                log(f"rendered {name} ({p['start']:.0f}-{p['end']:.0f}s) in {time.time() - t1:.0f}s")
             except Exception as e:
                 errors.append(f"render {name}: {e}"); continue
             meta.append({"file": name, "engine": "AutoClip" if p["engine"] == "autoclip" else "Gemini Pro",

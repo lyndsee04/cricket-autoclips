@@ -52,6 +52,25 @@ def stream_url(page_html):
     return m.group(0) if m else None
 
 
+def published(html):
+    """Video upload time in IST as ISO string ('' if not found)."""
+    from datetime import datetime, timedelta, timezone
+    ist = timezone(timedelta(hours=5, minutes=30))
+    m = re.search(r'"uploadDate"\s*:\s*"([^"]+)"', html)
+    if m:
+        try:
+            return datetime.fromisoformat(m.group(1).replace("Z", "+00:00")).astimezone(ist).isoformat()
+        except ValueError:
+            pass
+    m = re.search(r"\b(\d{1,2} [A-Z][a-z]{2} 20\d\d), (\d{1,2}:\d\d [ap]m)", html)
+    if m:
+        try:
+            return datetime.strptime(f"{m.group(1)} {m.group(2).upper()}", "%d %b %Y %I:%M %p").replace(tzinfo=ist).isoformat()
+        except ValueError:
+            pass
+    return ""
+
+
 def main():
     seen = json.loads(SEEN.read_text()) if SEEN.exists() else []
     new = 0
@@ -79,7 +98,7 @@ def main():
         out = WORK / f"src{new + 1}.mp4"
         subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-t", str(MAX_MINUTES * 60),
                         "-i", src, "-c", "copy", str(out)], check=True)
-        meta.append({"file": out.name, "title": title, "source_url": url})
+        meta.append({"file": out.name, "title": title, "source_url": url, "published": published(html)})
         seen.append(url)
         new += 1
         print(f"downloaded {url}")

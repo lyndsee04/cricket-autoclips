@@ -335,7 +335,7 @@ def main():
             meta.append({"file": name, "engine": "AutoClip" if p["engine"] == "autoclip" else "Gemini Pro",
                          "style": style[0], "hook": p["hook"], "title": p.get("title", p["hook"]),
                          "description": p.get("description", ""), "hashtags": p.get("hashtags", ""),
-                         "source_url": src["source_url"], "source_title": src["title"],
+                         "source_url": src["source_url"], "source_title": src["title"], "published": src.get("published", ""),
                          "start": p["start"], "end": p["end"], "model": MODEL,
                          "made_at": datetime.now(timezone.utc).isoformat()})
     (OUT / "metadata.json").write_text(json.dumps(meta, indent=1, ensure_ascii=False))

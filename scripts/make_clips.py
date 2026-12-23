@@ -154,18 +154,21 @@ def esc(t):
 
 
 def build_ass(segs, start, end, hook, style, path):
-    _, font, base, hi, outline, bar = style
+    name, font, base, hi, outline, bar = style
     dur = end - start
+    # hook = big title on a solid colour box; dark text on light boxes so it always reads
+    hook_txt = "&H00FFFFFF" if name == "Red Impact" else "&H00000000"
+    hook_size = {"Anton": 130, "Bebas Neue": 150}.get(font, 108)
     head = f"""[Script Info]
 ScriptType: v4.00+
 PlayResX: 1080
 PlayResY: 1920
-WrapStyle: 2
+WrapStyle: 0
 
 [V4+ Styles]
 Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
 Style: Cap,{font},104,{base},{hi},{outline},&H90000000,0,0,0,0,100,100,2,0,1,7,4,5,50,50,0,1
-Style: Hook,{font},76,&H00FFFFFF,&H00FFFFFF,{hi},&H00000000,0,0,0,0,100,100,1,0,3,18,0,8,70,70,150,1
+Style: Hook,{font},{hook_size},{hook_txt},{hook_txt},{hi},&H80000000,0,0,0,0,100,100,1,0,3,22,0,8,60,60,150,1
 Style: Tag,Poppins Black,34,&H00000000,&H00000000,{hi},&H00000000,0,0,0,0,100,100,3,0,3,10,0,8,0,0,95,1
 """
     ev = ["", "[Events]", "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text"]

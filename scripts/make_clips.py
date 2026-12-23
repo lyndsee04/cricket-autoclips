@@ -198,20 +198,38 @@ def render(video, start, end, hook, style, ass, out):
     build_ass(SEGS, start, end, hook, style, ass)
     bar = style[5].replace("&H00", "")
     bar_rgb = "0x" + bar[4:6] + bar[2:4] + bar[0:2]
-    fc = (f"[0:v]fps=30,setpts=PTS-STARTPTS,split[a][b];"
-          f"[a]scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,boxblur=28:4,eq=brightness=-0.12[bg];"
-          f"[b]scale=-2:1180,crop=1080:1180,"
-          f"scale=w='trunc(1080*(1+0.07*t/{dur:.2f})/2)*2':h=-2:eval=frame,crop=1080:1180,setsar=1[fg];"
-          f"[bg][fg]overlay=0:(H-h)/2-40[v1];"
-          f"color=c={bar_rgb}:s=1080x14:r=30[bar];"
-          f"[v1][bar]overlay=x='-W+W*t/{dur:.2f}':y=H-14:shortest=1[v2];"
-          f"[v2]subtitles={ass}:fontsdir={Path.home() / '.fonts'}[v]")
-    subprocess.run(["ffmpeg", "-nostdin", "-y", "-loglevel", "error", "-ss", f"{start:.2f}", "-to", f"{end:.2f}", "-i", str(video),
-                    "-filter_complex", fc, "-map", "[v]", "-map", "0:a?",
-                    "-af", "asetpts=PTS-STARTPTS,aresample=async=1:first_pts=0,loudnorm=I=-14:TP=-1.5:LRA=11",
-                    "-c:v", "libx264", "-preset", "medium", "-crf", "19", "-pix_fmt", "yuv420p",
-                    "-c:a", "aac", "-b:a", "160k", "-movflags", "+faststart", str(out)], check=True,
-                   timeout=max(600, int(dur * 25)))  # a pick outside the video makes ffmpeg hang forever
+    subs = f"subtitles={ass}:fontsdir={Path.home() / '.fonts'}"
+    full = (f"[0:v]fps=30,setpts=PTS-STARTPTS,split[a][b];"
+            f"[a]scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,boxblur=28:4,eq=brightness=-0.12[bg];"
+            f"[b]scale=-2:1180,crop=1080:1180,"
+            f"scale=w='trunc(1080*(1+0.07*t/{dur:.2f})/2)*2':h=-2:eval=frame,crop=1080:1180,setsar=1[fg];"
+            f"[bg][fg]overlay=0:(H-h)/2-40[v1];"
+            f"color=c={bar_rgb}:s=1080x14:r=30:d={dur + 1:.2f}[bar];"
+            f"[v1][bar]overlay=x='-W+W*t/{dur:.2f}':y=H-14:shortest=1[v2];"
+            f"[v2]{subs}[v]")
+    simple = (f"[0:v]fps=30,setpts=PTS-STARTPTS,split[a][b];"
+              f"[a]scale=540:960:force_original_aspect_ratio=increase,crop=540:960,boxblur=14:2,scale=1080:1920,eq=brightness=-0.12[bg];"
+              f"[b]scale=-2:1180,crop=1080:1180,setsar=1[fg];"
+              f"[bg][fg]overlay=0:(H-h)/2-40[v1];[v1]{subs}[v]")
+    nosub = simple.replace(f"[v1]{subs}[v]", "[v1]null[v]")
+    attempts = [(full, "medium", True, max(420, int(dur * 14))),
+                (simple, "veryfast", False, max(300, int(dur * 8))),
+                (nosub, "veryfast", False, max(240, int(dur * 6)))]
+    last = None
+    for i, (fc, preset, norm, tmo) in enumerate(attempts):
+        af = "asetpts=PTS-STARTPTS,aresample=async=1:first_pts=0" + (",loudnorm=I=-14:TP=-1.5:LRA=11" if norm else "")
+        try:
+            subprocess.run(["ffmpeg", "-nostdin", "-y", "-loglevel", "error", "-ss", f"{start:.2f}", "-to", f"{end:.2f}", "-i", str(video),
+                            "-filter_complex", fc, "-map", "[v]", "-map", "0:a?", "-af", af,
+                            "-c:v", "libx264", "-preset", preset, "-crf", "19", "-pix_fmt", "yuv420p",
+                            "-c:a", "aac", "-b:a", "160k", "-movflags", "+faststart", str(out)], check=True, timeout=tmo)
+            if i:
+                log(f"render used fallback attempt {i + 1}")
+            return
+        except Exception as e:
+            last = e
+            log(f"render attempt {i + 1} failed: {str(e)[-120:]}")
+    raise last
 
 
 def transcript_text(segs):

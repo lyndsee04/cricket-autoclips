@@ -84,12 +84,13 @@ def gemini(parts, json_out=False, temp=0.3):
 
 
 def tsec(v):
-    """Gemini sometimes returns '2:3' or '01:02.5' instead of seconds."""
+    """Gemini sometimes returns '2:3', '01:02.5' or an escaped '0\\\\.0' instead of seconds."""
     if isinstance(v, (int, float)):
         return float(v)
-    v = str(v).strip().replace(",", ".")
+    v = str(v).strip().replace(",", ".").replace("\\", "")
     sec = 0.0
     for part in v.split(":"):
+        part = "".join(ch for ch in part if ch.isdigit() or ch == ".")
         sec = sec * 60 + float(part or 0)
     return sec
 
@@ -215,9 +216,9 @@ def render(video, start, end, hook, style, ass, out):
               f"[b]scale=-2:1180,crop=1080:1180,setsar=1[fg];"
               f"[bg][fg]overlay=0:(H-h)/2-40[v1];[v1]{subs}[v]")
     nosub = simple.replace(f"[v1]{subs}[v]", "[v1]null[v]")
-    attempts = [(full, "medium", True, max(420, int(dur * 14))),
-                (simple, "veryfast", False, max(300, int(dur * 8))),
-                (nosub, "veryfast", False, max(240, int(dur * 6)))]
+    attempts = [(full, "medium", True, max(150, int(dur * 3))),
+                (simple, "veryfast", False, max(180, int(dur * 6))),
+                (nosub, "veryfast", False, max(120, int(dur * 4)))]
     last = None
     for i, (fc, preset, norm, tmo) in enumerate(attempts):
         af = "asetpts=PTS-STARTPTS,aresample=async=1:first_pts=0" + (",loudnorm=I=-14:TP=-1.5:LRA=11" if norm else "")

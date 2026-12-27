@@ -81,7 +81,7 @@ jobs:
         run: python scripts/send_telegram.py
       - name: Backup as artifact
         if: always() && steps.discover.outputs.count != '0' && steps.discover.outputs.count != ''
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: clips-${{ github.run_id }}
           path: |

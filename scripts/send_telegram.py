@@ -10,8 +10,15 @@ LIMIT = 48 * 1024 * 1024  # bot upload limit is 50 MB
 
 
 def msg(text):
-    requests.post(f"{API}/sendMessage", data={"chat_id": CHAT, "text": text[:4000], "disable_web_page_preview": "true"},
-                  timeout=60)
+    for attempt in range(5):
+        try:
+            r = requests.post(f"{API}/sendMessage", data={"chat_id": CHAT, "text": text[:4000], "disable_web_page_preview": "true"},
+                              timeout=60)
+            if r.ok:
+                return
+        except requests.RequestException:
+            pass
+        time.sleep(5 * (attempt + 1))
 
 
 def shrink(path):

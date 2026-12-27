@@ -80,7 +80,7 @@ jobs:
         if: steps.discover.outputs.count != '0'
         run: python scripts/send_telegram.py
       - name: Backup as artifact
-        if: steps.discover.outputs.count != '0'
+        if: always() && steps.discover.outputs.count != '0' && steps.discover.outputs.count != ''
         uses: actions/upload-artifact@v4
         with:
           name: clips-${{ github.run_id }}
@@ -90,7 +90,7 @@ jobs:
             work/*.srt
           retention-days: 90
       - name: Backup as Release
-        if: steps.discover.outputs.count != '0'
+        if: always() && steps.discover.outputs.count != '0' && steps.discover.outputs.count != ''
         run: |
           tag="clips-$(date -u +%Y%m%d-%H%M)-${GITHUB_RUN_ID}"
           cp work/*.srt out/ 2>/dev/null || true

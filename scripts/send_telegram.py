@@ -112,9 +112,19 @@ for i, m in enumerate(meta, 1):
                 r = requests.post(f"{API}/sendVideo",
                                   data={"chat_id": CHAT, "caption": caption, "parse_mode": "HTML", "supports_streaming": "true",
                                         "width": 1080, "height": 1920},
-                                  files={"video": f}, timeout=900)
+                                  files={"video": f, **({"thumbnail": open(Path("out") / m["thumb"], "rb")} if m.get("thumb") and (Path("out") / m["thumb"]).exists() else {})},
+                                  timeout=900)
             if r.ok:
-                sent += 1; break
+                sent += 1
+                cov = Path("out") / m.get("cover", "")
+                if m.get("cover") and cov.exists():  # cover / thumbnail for YouTube & Facebook upload
+                    try:
+                        with open(cov, "rb") as c:
+                            requests.post(f"{API}/sendPhoto", data={"chat_id": CHAT, "caption": f"🖼 #{i} ka thumbnail / cover"},
+                                          files={"photo": c}, timeout=120)
+                    except requests.RequestException:
+                        pass
+                break
             if r.status_code == 429:
                 time.sleep(int(r.json().get("parameters", {}).get("retry_after", 30)) + 1); continue
         except requests.RequestException:

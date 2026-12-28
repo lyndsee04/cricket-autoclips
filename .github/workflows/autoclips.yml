@@ -4,7 +4,7 @@ name: autoclips
 # (Settings > Secrets and variables > Actions > Variables).
 on:
   schedule:
-    - cron: "30 */2 * * *"   # every 2 hours (cheap check when nothing new)
+    - cron: "20 * * * *"   # every hour (public repo: free minutes; cheap check when nothing new)
   workflow_dispatch:
     inputs:
       video_url:
@@ -49,7 +49,7 @@ jobs:
       TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
       GEMINI_MODEL: ${{ vars.GEMINI_MODEL || 'gemini-flash-latest' }}
       ENGINES: ${{ vars.ENGINES || 'gemini,autoclip' }}
-      CLIPS_PER_ENGINE: ${{ vars.CLIPS_PER_ENGINE || '3' }}
+      CLIPS_PER_ENGINE: ${{ vars.CLIPS_PER_ENGINE || '5' }}
       GH_TOKEN: ${{ github.token }}
     steps:
       - uses: actions/checkout@v4
@@ -58,9 +58,9 @@ jobs:
           python-version: "3.12"
       - name: Install latest tools (self-upgrading every run)
         run: |
-          sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg fonts-noto-core fonts-noto-ui-core
+          sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg fonts-noto-core fonts-noto-ui-core fonts-noto-color-emoji
           python -m pip install -U pip
-          python -m pip install -U -r requirements.txt || python -m pip install -U requests
+          python -m pip install -U -r requirements.txt || python -m pip install -U requests pillow
           mkdir -p ~/.fonts
           for u in ofl/anton/Anton-Regular.ttf ofl/bebasneue/BebasNeue-Regular.ttf ofl/poppins/Poppins-ExtraBold.ttf ofl/poppins/Poppins-Black.ttf; do
             curl -sfL --retry 3 -o ~/.fonts/$(basename $u) https://github.com/google/fonts/raw/main/$u || true
@@ -79,22 +79,14 @@ jobs:
       - name: Send to Telegram
         if: steps.discover.outputs.count != '0'
         run: python scripts/send_telegram.py
-      - name: Backup as artifact
-        if: always() && steps.discover.outputs.count != '0' && steps.discover.outputs.count != ''
-        uses: actions/upload-artifact@v4
-        with:
-          name: clips-${{ github.run_id }}
-          path: |
-            out/*.mp4
-            out/metadata.json
-            work/*.srt
-          retention-days: 90
       - name: Backup as Release
         if: always() && steps.discover.outputs.count != '0' && steps.discover.outputs.count != ''
         run: |
           tag="clips-$(date -u +%Y%m%d-%H%M)-${GITHUB_RUN_ID}"
           cp work/*.srt out/ 2>/dev/null || true
-          gh release create "$tag" out/*.mp4 out/metadata.json out/*.srt --title "$tag" --notes "Auto clips run ${GITHUB_RUN_ID}"
+          shopt -s nullglob
+          # draft = only the owner can see it (repo is public, BCCI footage must not be public)
+          gh release create "$tag" --draft out/*.mp4 out/*_cover.jpg out/metadata.json out/*.srt --title "$tag" --notes "Auto clips run ${GITHUB_RUN_ID}"
           # keep the newest 60 clip releases (code backups are separate)
           gh release list --limit 300 --json tagName,createdAt -q '[.[]|select(.tagName|startswith("clips-"))]|sort_by(.createdAt)|reverse|.[60:]|.[].tagName' \
             | xargs -r -n1 gh release delete --yes --cleanup-tag

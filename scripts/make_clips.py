@@ -14,6 +14,8 @@ import base64, json, os, re, subprocess, sys, time, traceback
 from datetime import datetime, timezone
 from pathlib import Path
 import requests
+sys.path.insert(0, str(Path(__file__).parent))
+import visuals
 
 KEY = os.environ["GEMINI_API_KEY"]
 MODEL = os.environ.get("GEMINI_MODEL", "gemini-flash-latest")
@@ -154,7 +156,7 @@ def esc(t):
     return t.replace("\\", "").replace("{", "(").replace("}", ")")
 
 
-def build_ass(segs, start, end, hook, style, path):
+def build_ass(segs, start, end, hook, style, path, hook_in_ass=True):
     name, font, base, hi, outline, bar = style
     dur = end - start
     # hook = big title on a solid colour box; dark text on light boxes so it always reads
@@ -174,7 +176,8 @@ Style: Tag,Poppins Black,34,&H00000000,&H00000000,{hi},&H00000000,0,0,0,0,100,10
 """
     ev = ["", "[Events]", "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text"]
     # hook slides down and pops (no brand tag, per owner)
-    ev.append(f"Dialogue: 2,{ass_time(0)},{ass_time(dur)},Hook,,0,0,0,,"
+    if hook_in_ass:
+      ev.append(f"Dialogue: 2,{ass_time(0)},{ass_time(dur)},Hook,,0,0,0,,"
               f"{{\\move(540,-160,540,175,0,380)\\an8\\fscx70\\fscy70\\t(0,380,\\fscx104\\fscy104)\\t(380,520,\\fscx100\\fscy100)}}"
               f"{esc(hook.upper())}")
     words = words_timed(segs, start, end)
@@ -197,9 +200,15 @@ Style: Tag,Poppins Black,34,&H00000000,&H00000000,{hi},&H00000000,0,0,0,0,100,10
     Path(path).write_text(head + "\n".join(ev) + "\n", encoding="utf-8")
 
 
-def render(video, start, end, hook, style, ass, out):
+def render(video, start, end, hook, style, ass, out, emoji=""):
     dur = end - start
-    build_ass(SEGS, start, end, hook, style, ass)
+    png = None
+    try:  # hook as an image so it can carry a real colour emoji
+        png = visuals.hook_png(hook, emoji, style, Path(ass).with_suffix(".hook.png"))
+    except Exception as e:
+        log(f"hook png failed, using text hook: {e}")
+    build_ass(SEGS, start, end, visuals.strip_emoji(hook), style, ass, hook_in_ass=png is None)
+    hk = (f"[1:v]format=rgba[hk];[{{v}}][hk]overlay=x=(W-w)/2:y='if(lt(t,0.35),-h+(95+h)*t/0.35,95)'[vh];") if png else ""
     bar = style[5].replace("&H00", "")
     bar_rgb = "0x" + bar[4:6] + bar[2:4] + bar[0:2]
     subs = f"subtitles={ass}:fontsdir={Path.home() / '.fonts'}"
@@ -210,12 +219,14 @@ def render(video, start, end, hook, style, ass, out):
             f"[bg][fg]overlay=0:(H-h)/2-40[v1];"
             f"color=c={bar_rgb}:s=1080x14:r=30:d={dur + 1:.2f}[bar];"
             f"[v1][bar]overlay=x='-W+W*t/{dur:.2f}':y=H-14:shortest=1[v2];"
-            f"[v2]{subs}[v]")
+            + (hk.format(v="v2") + f"[vh]{subs}[v]" if png else f"[v2]{subs}[v]"))
     simple = (f"[0:v]fps=30,setpts=PTS-STARTPTS,split[a][b];"
               f"[a]scale=540:960:force_original_aspect_ratio=increase,crop=540:960,boxblur=14:2,scale=1080:1920,eq=brightness=-0.12[bg];"
               f"[b]scale=-2:1180,crop=1080:1180,setsar=1[fg];"
-              f"[bg][fg]overlay=0:(H-h)/2-40[v1];[v1]{subs}[v]")
-    nosub = simple.replace(f"[v1]{subs}[v]", "[v1]null[v]")
+              f"[bg][fg]overlay=0:(H-h)/2-40[v1];"
+              + (hk.format(v="v1") + f"[vh]{subs}[v]" if png else f"[v1]{subs}[v]"))
+    nosub = simple.replace(f"{subs}[v]", "null[v]")
+    extra = ["-i", str(png)] if png else []
     attempts = [(full, "medium", True, max(150, int(dur * 3))),
                 (simple, "veryfast", False, max(180, int(dur * 6))),
                 (nosub, "veryfast", False, max(120, int(dur * 4)))]
@@ -223,7 +234,7 @@ def render(video, start, end, hook, style, ass, out):
     for i, (fc, preset, norm, tmo) in enumerate(attempts):
         af = "asetpts=PTS-STARTPTS,aresample=async=1:first_pts=0" + (",loudnorm=I=-14:TP=-1.5:LRA=11" if norm else "")
         try:
-            subprocess.run(["ffmpeg", "-nostdin", "-y", "-loglevel", "error", "-ss", f"{start:.2f}", "-to", f"{end:.2f}", "-i", str(video),
+            subprocess.run(["ffmpeg", "-nostdin", "-y", "-loglevel", "error", "-ss", f"{start:.2f}", "-to", f"{end:.2f}", "-i", str(video), *extra,
                             "-filter_complex", fc, "-map", "[v]", "-map", "0:a?", "-af", af,
                             "-c:v", "libx264", "-preset", preset, "-crf", "19", "-pix_fmt", "yuv420p",
                             "-c:a", "aac", "-b:a", "160k", "-movflags", "+faststart", str(out)], check=True, timeout=tmo)
@@ -240,17 +251,26 @@ def transcript_text(segs):
     return "\n".join(f"[{float(s['start']):.1f}-{float(s['end']):.1f}] {s['text']}" for s in segs)[:150000]
 
 
-PACK = ("For each, also write: hook (punchy 3-6 word on-screen hook, Hinglish or English), "
-        "title (YouTube Shorts title under 80 chars, curiosity-driven, no clickbait lies), "
-        "description (2 lines Hinglish), hashtags (8 relevant hashtags as one string).")
+PACK = ("Write like a real Indian cricket fan-page admin, not like an AI. Casual, desi, emotional Hinglish in Roman script, "
+        "the way people actually talk. Never use AI-sounding words (unleashed, epic, ultimate, insane, must watch, "
+        "game-changer, journey, legendary moment, you won't believe), no colons in titles, no fake claims. "
+        "For each clip also write: hook (2-5 word on-screen line that makes people stop scrolling, e.g. "
+        "'Gill ne sach bol diya', 'Rohit bhai ka jawab', 'Ye line dil chhu gayi'; no emoji, no hashtag), "
+        "emoji (exactly ONE emoji matching the mood, e.g. 🔥 😂 😳 🥹 💪 🏏 😤 ❤️), "
+        "thumb (2-4 word thumbnail text, bold and curious, can differ from hook), "
+        "title (YouTube Shorts title under 70 chars with the player's name, natural Hinglish, at most one emoji), "
+        "description (2 short casual lines like a fan talking, end with one question that makes people comment), "
+        "hashtags (7 hashtags as one string: #shorts #cricket #teamindia + player/match specific).")
+VARY = ("Make every clip's hook and title feel different from the others: vary the opening words, tone and emoji.")
 
 
 def picks_gemini(segs, source_title):
     return gemini([{"text": f"Video: {source_title}\nTranscript:\n{transcript_text(segs)}\n\n"
-                            f"Pick the {CLIPS_PER_ENGINE} best self-contained, highly shareable moments (25-70 seconds) "
+                            f"Pick up to {CLIPS_PER_ENGINE} self-contained, highly shareable moments (20-60 seconds) - as many as "
+                            "are genuinely strong, never filler. Each must make sense without context and hit in the first 2 seconds "
                             "for YouTube Shorts / Facebook Reels: strong opinions, emotion, funny lines, praise, big reveals. "
-                            "Start at the start of a sentence, end after a complete thought. " + PACK +
-                            " Return JSON list of {start, end, hook, title, description, hashtags}."}], True)
+                            "Start at the start of a sentence, end after a complete thought. " + PACK + VARY +
+                            " Return JSON list of {start, end, hook, emoji, thumb, title, description, hashtags}."}], True)
 
 
 def picks_autoclip(video, srt):
@@ -275,10 +295,10 @@ def add_copy(picks, segs, source_title):
                                        if float(s["end"]) > p["start"] and float(s["start"]) < p["end"])[:3000]}
              for i, p in enumerate(picks)]
     copy = gemini([{"text": f"Video: {source_title}\nClips (JSON): {json.dumps(spans, ensure_ascii=False)}\n\n" + PACK +
-                            " Return JSON list of {i, hook, title, description, hashtags} in the same order."}], True)
+                            VARY + " Return JSON list of {i, hook, emoji, thumb, title, description, hashtags} in the same order."}], True)
     for c in copy:
         if 0 <= int(c.get("i", -1)) < len(picks):
-            picks[int(c["i"])].update({k: c.get(k, "") for k in ("hook", "title", "description", "hashtags")})
+            picks[int(c["i"])].update({k: c.get(k, "") for k in ("hook", "emoji", "thumb", "title", "description", "hashtags")})
     return picks
 
 
@@ -329,12 +349,21 @@ def main():
                 errors.append(f"time budget hit, skipped render {name}"); continue
             try:
                 t1 = time.time()
-                render(video, p["start"], p["end"], p["hook"], style, WORK / f"c{n}.ass", OUT / name)
+                emo = visuals.first_emoji(p.get("emoji", "")) or "🔥"
+                p["hook"] = visuals.strip_emoji(p["hook"])
+                render(video, p["start"], p["end"], p["hook"], style, WORK / f"c{n}.ass", OUT / name, emo)
                 log(f"rendered {name} ({p['start']:.0f}-{p['end']:.0f}s) in {time.time() - t1:.0f}s")
             except Exception as e:
                 errors.append(f"render {name}: {e}"); continue
+            cover = thumb = ""
+            try:  # cover image for YouTube/Facebook + Telegram preview
+                c, sm = visuals.thumbnail(video, p["start"] + min(3.0, (p["end"] - p["start"]) / 3), p.get("thumb") or p["hook"],
+                                          emo, style, OUT / name.replace(".mp4", "_cover.jpg"))
+                cover, thumb = c.name, sm.name
+            except Exception as e:
+                log(f"thumbnail failed for {name}: {e}")
             meta.append({"file": name, "engine": "AutoClip" if p["engine"] == "autoclip" else "Gemini Pro",
-                         "style": style[0], "hook": p["hook"], "title": p.get("title", p["hook"]),
+                         "style": style[0], "hook": p["hook"], "emoji": emo, "cover": cover, "thumb": thumb, "title": p.get("title", p["hook"]),
                          "description": p.get("description", ""), "hashtags": p.get("hashtags", ""),
                          "source_url": src["source_url"], "source_title": src["title"], "published": src.get("published", ""),
                          "start": p["start"], "end": p["end"], "model": MODEL,

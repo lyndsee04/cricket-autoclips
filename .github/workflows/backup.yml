@@ -21,10 +21,11 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           d=$(date -u +%Y%m%d)
-          git bundle create repo-$d.bundle --all
-          tar czf code-$d.tar.gz --exclude=.git .
-          gh release create "backup-$d" repo-$d.bundle code-$d.tar.gz --title "Backup $d" --notes "Weekly full backup" || \
-            gh release upload "backup-$d" repo-$d.bundle code-$d.tar.gz --clobber
+          out=$RUNNER_TEMP/bk; mkdir -p $out
+          git bundle create $out/repo-$d.bundle --all
+          tar czf $out/code-$d.tar.gz --exclude=.git -C "$GITHUB_WORKSPACE" .
+          gh release create "backup-$d" $out/repo-$d.bundle $out/code-$d.tar.gz --title "Backup $d" --notes "Weekly full backup" || \
+            gh release upload "backup-$d" $out/repo-$d.bundle $out/code-$d.tar.gz --clobber
           gh release list --limit 300 --json tagName,createdAt -q '[.[]|select(.tagName|startswith("backup-"))]|sort_by(.createdAt)|reverse|.[12:]|.[].tagName' \
             | xargs -r -n1 gh release delete --yes --cleanup-tag
   alert:
